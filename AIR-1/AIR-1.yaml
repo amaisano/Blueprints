@@ -164,6 +164,34 @@ blueprint:
               unit_of_measurement: '%'
               step: 1.0
               mode: slider
+    pm_alert_settings:
+      name: PM alert timing
+      icon: mdi:timer-sand
+      collapsed: true
+      input:
+        pm_hold:
+          name: Time over the limit before alerting
+          description: Any PM size must stay above its maximum for this long before
+            an alert is sent.
+          default: 5
+          selector:
+            number:
+              min: 0
+              max: 60
+              step: 1
+              unit_of_measurement: min
+              mode: slider
+        pm_cooldown:
+          name: Quiet time after a PM alert
+          description: No further PM alerts, reminders included, are sent for this long.
+          default: 60
+          selector:
+            number:
+              min: 0
+              max: 240
+              step: 5
+              unit_of_measurement: min
+              mode: slider
     pm1_settings:
       name: PM1
       icon: mdi:weather-fog
@@ -469,18 +497,16 @@ triggers:
 - trigger: template
   value_template: "{{ states(humidity_sensor)|float(0) < min_humidity }}"
   id: humidity_min
+# PM sizes are cumulative (PM10 includes PM4, PM2.5 and PM1), so they share one trigger
 - trigger: template
-  value_template: "{{ states(pm1_sensor)|float(0) > max_pm1 }}"
-  id: pm1
-- trigger: template
-  value_template: "{{ states(pm25_sensor)|float(0) > max_pm25 }}"
-  id: pm25
-- trigger: template
-  value_template: "{{ states(pm4_sensor)|float(0) > max_pm4 }}"
-  id: pm4
-- trigger: template
-  value_template: "{{ states(pm10_sensor)|float(0) > max_pm10 }}"
-  id: pm10
+  value_template: >-
+    {{ states(pm1_sensor)|float(0) > max_pm1
+       or states(pm25_sensor)|float(0) > max_pm25
+       or states(pm4_sensor)|float(0) > max_pm4
+       or states(pm10_sensor)|float(0) > max_pm10 }}
+  for:
+    minutes: !input pm_hold
+  id: pm
 - trigger: template
   value_template: "{{ states(voc_sensor)|float(0) > max_voc }}"
   id: voc
@@ -561,54 +587,6 @@ action:
     title: '{{ area_name(humidity_sensor) }} Humidity Alert'
     message: The humidity is {{ states(humidity_sensor)|round(1) }}% which is below the minimum
       of {{ min_humidity }}%.
-    data: "{{ device_message_data }}"
-- alias: Max PM1 Alert
-  if:
-  - condition: template
-    value_template: "{{ states(pm1_sensor)|float(0) > max_pm1 and trigger.id in ['time', 'pm1'] }}"
-  then:
-  - device_id: !input notify_device
-    domain: mobile_app
-    type: notify
-    title: '{{ area_name(pm1_sensor)}} PM1 Alert'
-    message: The PM1 level is {{ states(pm1_sensor)|round(1) }}µg/m³ which is above the maximum
-      of {{ max_pm1 }}µg/m³.
-    data: "{{ device_message_data }}"
-- alias: Max PM2.5 Alert
-  if:
-  - condition: template
-    value_template: "{{ states(pm25_sensor)|float(0) > max_pm25 and trigger.id in ['time', 'pm25'] }}"
-  then:
-  - device_id: !input notify_device
-    domain: mobile_app
-    type: notify
-    title: '{{ area_name(pm25_sensor) }} PM2.5 Alert'
-    message: The PM2.5 level is {{ states(pm25_sensor)|round(1) }}µg/m³ which is above the
-      maximum of {{ max_pm25 }}µg/m³.
-    data: "{{ device_message_data }}"
-- alias: Max PM4 Alert
-  if:
-  - condition: template
-    value_template: "{{ states(pm4_sensor)|float(0) > max_pm4 and trigger.id in ['time', 'pm4'] }}"
-  then:
-  - device_id: !input notify_device
-    domain: mobile_app
-    type: notify
-    title: '{{ area_name(pm4_sensor) }} PM4 Alert'
-    message: The PM4 level is {{ states(pm4_sensor)|round(1) }}µg/m³ which is above the maximum
-      of {{ max_pm4 }}µg/m³.
-    data: "{{ device_message_data }}"
-- alias: Max PM10 Alert
-  if:
-  - condition: template
-    value_template: "{{ states(pm10_sensor)|float(0) > max_pm10 and trigger.id in ['time', 'pm10'] }}"
-  then:
-  - device_id: !input notify_device
-    domain: mobile_app
-    type: notify
-    title: '{{ area_name(pm10_sensor) }} PM10 Alert'
-    message: The PM10 level is {{ states(pm10_sensor)|round(1) }}µg/m³ which is above the maximum
-      of {{ max_pm10 }}µg/m³.
     data: "{{ device_message_data }}"
 - alias: Max VOC Index Alert
   if:
@@ -718,3 +696,33 @@ action:
     message: The methane level is {{ states(methane_sensor)|round(1) }}ppm which is above the
       maximum of {{ max_methane }}ppm.
     data: "{{ device_message_data }}"
+# Keep last: the delay holds this run open as the PM cooldown. Every other run ends at once,
+# so a run already active when this one triggers means a PM alert was sent recently.
+- alias: Max PM Alert
+  if:
+  - condition: template
+    value_template: >-
+      {{ trigger.id in ['time', 'pm'] and this.attributes.current|int(0) == 0
+         and (states(pm1_sensor)|float(0) > max_pm1
+              or states(pm25_sensor)|float(0) > max_pm25
+              or states(pm4_sensor)|float(0) > max_pm4
+              or states(pm10_sensor)|float(0) > max_pm10) }}
+  then:
+  - device_id: !input notify_device
+    domain: mobile_app
+    type: notify
+    title: '{{ area_name(pm10_sensor) }} Particulate Alert'
+    message: >-
+      {% set ns = namespace(over=[]) %}
+      {% for name, sensor, limit in [('PM10', pm10_sensor, max_pm10), ('PM4', pm4_sensor, max_pm4),
+                                     ('PM2.5', pm25_sensor, max_pm25), ('PM1', pm1_sensor, max_pm1)] %}
+        {% if states(sensor)|float(0) > limit %}
+          {% set ns.over = ns.over + [name ~ ' ' ~ states(sensor)|float|round(1) ~ ' (max ' ~ limit ~ ')'] %}
+        {% endif %}
+      {% endfor %}
+      Above the maximum, in µg/m³: {{ ns.over|join(', ') }}
+    data: "{{ device_message_data }}"
+  - delay:
+      minutes: !input pm_cooldown
+mode: parallel
+max: 20
